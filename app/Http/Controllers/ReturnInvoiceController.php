@@ -57,7 +57,8 @@ class ReturnInvoiceController extends Controller
                     throw new \RuntimeException("الكمية المرتجعة أكبر من المتبقي للمنتج {$invoiceItem->product_name}");
                 }
 
-                $total += $invoiceItem->price * $item['quantity'];
+                // ✅ المرتجع بقيمة اللي العميل دفعه فعلاً (بعد خصم العرض) مش السعر الكامل
+                $total += $this->refundLineTotal($invoiceItem, $item['quantity']);
             }
 
             /*
@@ -138,7 +139,7 @@ class ReturnInvoiceController extends Controller
                     'size'         => $invoiceItem->size,
                     'quantity'     => $item['quantity'],
                     'price'        => $invoiceItem->price,
-                    'total'        => $invoiceItem->price * $item['quantity'],
+                    'total'        => $this->refundLineTotal($invoiceItem, $item['quantity']),
                 ]);
 
                 $unitId = $invoiceItem->unit_id;
@@ -282,6 +283,24 @@ class ReturnInvoiceController extends Controller
                 'message' => $e->getMessage(),
             ], $e instanceof \RuntimeException ? 400 : 500);
         }
+    }
+
+    /**
+     * قيمة مرتجع صنف = (إجمالي السطر بعد خصم العرض ÷ الكمية المباعة) × الكمية المرتجعة.
+     * الفواتير القديمة (من غير عرض) total فيها = السعر × الكمية فالنتيجة زي ما كانت.
+     */
+    private function refundLineTotal($invoiceItem, $returnQuantity): float
+    {
+        $soldQty = (float) $invoiceItem->quantity;
+        if ($soldQty <= 0) {
+            return 0.0;
+        }
+
+        $lineNet = $invoiceItem->total !== null
+            ? (float) $invoiceItem->total
+            : (float) $invoiceItem->price * $soldQty;
+
+        return round($lineNet / $soldQty * (float) $returnQuantity, 2);
     }
 
     private function findInvoiceItem(Invoice $invoice, array $returnItem)

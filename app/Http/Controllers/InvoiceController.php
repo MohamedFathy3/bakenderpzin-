@@ -11,6 +11,7 @@ use App\Models\Invoice;
 use App\Models\InvoiceItem;
 use App\Models\InvoicePayment;
 use App\Models\LoyaltySetting;
+use App\Models\Offer;
 use App\Models\Product;
 use App\Models\Treasury;
 use App\Models\TreasuryTransaction;
@@ -136,6 +137,12 @@ public function store(Request $request)
         'customer_id' => 'nullable|integer|exists:customers,id',
         'redeem_points' => 'nullable|integer|min:0',
         'total' => 'nullable|numeric|min:0',
+        'items' => 'required|array|min:1',
+        'items.*.product_id' => 'required|integer',
+        'items.*.quantity' => 'required|numeric|min:1',
+        'items.*.price' => 'required|numeric|min:0',
+        'items.*.offer_id' => 'nullable|integer',
+        'offline_sync' => 'nullable|boolean',
         'payments' => 'present|array',
         'payments.*.method' => 'required|in:cash,card,wallet',
         'payments.*.amount' => 'required|numeric|min:0',
@@ -187,6 +194,34 @@ public function store(Request $request)
         $total = collect($request->items)
             ->sum(fn ($item) => $item['price'] * $item['quantity']);
 
+        // ============================================================
+        // ✅ العروض: نجيب العروض اللي الكاشير طبّقها ونتأكد إنها لسه شغالة
+        // (active + جوه الوقت + ما استنفدتش الحد الأقصى) مع قفل الصف
+        // عشان استخدامين في نفس اللحظة ما يتخطوش الحد.
+        // ============================================================
+        // فواتير الأوفلاين بتتبعت بعد البيع بوقت: العرض كان شغال وقت البيع حتى لو خلص دلوقتي،
+        // فبنتحقق بس إنه موجود ومربوط بالمنتج (من غير فحص الوقت/الحد الأقصى).
+        $offlineSync = $request->boolean('offline_sync');
+        $claimedOfferIds = collect($request->items)->pluck('offer_id')->filter()->map(fn ($id) => (int) $id)->unique()->values();
+        $offers = $claimedOfferIds->isEmpty()
+            ? collect()
+            : ($offlineSync ? Offer::query() : Offer::running())
+                ->with('products:id')->whereIn('id', $claimedOfferIds)->lockForUpdate()->get()->keyBy('id');
+        $usedOfferIds = [];
+
+        // ✅ إجمالي خصم العروض محسوب من السيرفر (نفس معادلة unitDiscount اللي بتتسجل على كل صنف)
+        $offersDiscountTotal = 0.0;
+        foreach ($request->items as $it) {
+            if (empty($it['offer_id'])) {
+                continue;
+            }
+            $o = $offers->get((int) $it['offer_id']);
+            if ($o) {
+                $offersDiscountTotal += round($o->unitDiscount((float) $it['price'], (int) $it['quantity']) * (int) $it['quantity'], 2);
+            }
+        }
+        $offersDiscountTotal = round($offersDiscountTotal, 2);
+
         $externalPaid = collect($request->payments)->sum('amount');
         $cashPaid = collect($request->payments)->where('method', 'cash')->sum('amount');
         $cardPaid = collect($request->payments)->where('method', 'card')->sum('amount');
@@ -196,9 +231,18 @@ public function store(Request $request)
 
         $invoiceNumber = 'INV-' . now()->format('Ymd') . '-' . rand(1000, 9999);
         $discountPercentage = $request->discount_percentage ?? 0;
-        $discountAmount = ($total * $discountPercentage) / 100;
-        $netTotal = $total - $discountAmount;
+        // الخصم اليدوي على الفاتورة بيتحسب بعد خصم العروض
+        $subtotalAfterOffers = $total - $offersDiscountTotal;
+        $discountAmount = ($subtotalAfterOffers * $discountPercentage) / 100;
+        $netTotal = $subtotalAfterOffers - $discountAmount;
         $invoiceTotal = $request->has('total') ? (float) $request->input('total') : $netTotal;
+        // مراجعة: لو إجمالي الفرونت مختلف عن حساب السيرفر (بعد العروض) نسجل تحذير للمراجعة
+        if ($request->has('total') && abs($invoiceTotal - $netTotal) > 0.5) {
+            Log::warning('⚠️ Invoice total mismatch', [
+                'client_total' => $invoiceTotal, 'server_total' => $netTotal,
+                'offers_discount' => $offersDiscountTotal, 'cashier_id' => $cashierId,
+            ]);
+        }
         $redeemedPoints = (int) $request->input('redeem_points', 0);
         $loyaltyDiscountAmount = 0;
         $loyaltySetting = null;
@@ -330,6 +374,26 @@ public function store(Request $request)
                 throw new \RuntimeException("الكمية المتوفرة في المخزون للمنتج '{$product->name}' أقل من المطلوبة");
             }
 
+            // ✅ التحقق من العرض المطبّق على الصنف وحساب خصمه من السيرفر
+            $offerId = null;
+            $offerDiscount = 0.0;
+            if (!empty($item['offer_id'])) {
+                $offer = $offers->get((int) $item['offer_id']);
+
+                if (!$offer || !$offer->products->contains('id', $product->id)) {
+                    throw new \RuntimeException("العرض المطبّق على '{$product->name}' انتهى أو لم يعد ساريًا، حدّث الصفحة وأعد المحاولة");
+                }
+
+                $unitDiscount = $offer->unitDiscount((float) $item['price'], $quantity);
+                if ($unitDiscount <= 0) {
+                    throw new \RuntimeException("الكمية المطلوبة من '{$product->name}' أقل من الحد الأدنى للعرض '{$offer->name}'");
+                }
+
+                $offerId = $offer->id;
+                $offerDiscount = round($unitDiscount * $quantity, 2);
+                $usedOfferIds[$offer->id] = true;
+            }
+
             $invoice->items()->create([
                 'product_id'   => $item['product_id'],
                 'product_name' => $item['product_name'] ?? $product->name,
@@ -340,7 +404,9 @@ public function store(Request $request)
                 'quantity'     => $item['quantity'],
                 'price'        => $item['price'],
                 'cost_price'   => $productUnit?->cost_price ?? $product->cost ?? 0,
-                'total'        => $item['price'] * $item['quantity'],
+                'offer_id'        => $offerId,
+                'discount_amount' => $offerDiscount,
+                'total'        => ($item['price'] * $item['quantity']) - $offerDiscount,
             ]);
 
             if ($colorStocks->isNotEmpty()) {
@@ -373,6 +439,11 @@ public function store(Request $request)
         // ============================================================
         // ✅ إضافة المدفوعات
         // ============================================================
+        // ✅ زيادة عداد استخدام العروض (مرة لكل فاتورة)
+        if (!empty($usedOfferIds)) {
+            Offer::whereIn('id', array_keys($usedOfferIds))->increment('current_uses');
+        }
+
         foreach ($request->payments as $payment) {
             $invoice->payments()->create([
                 'method' => $payment['method'],

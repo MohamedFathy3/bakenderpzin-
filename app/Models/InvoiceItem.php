@@ -18,4 +18,10 @@ class InvoiceItem extends Model
         return $this->belongsTo(Product::class, 'product_id');
     }
 
+    // العرض اللي اتباع بيه الصنف (لو فيه)
+    public function offer()
+    {
+        return $this->belongsTo(Offer::class, 'offer_id');
+    }
+
 }

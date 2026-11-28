@@ -1,4 +1,3 @@
-
 <?php
 use App\Http\Controllers\WarehouseTransferController;
 use App\Http\Controllers\AccountController;
@@ -245,6 +244,10 @@ Route::post('/products/add-stock', [ProductController::class, 'addStock']);
 //////////////////////////////////////// offer ////////////////////////////////
 
 Route::middleware(['auth:sanctum'])->group(function () {
+    // لازم قبل apiResource عشان 'reports' ما يتفسرش على إنه offer/{offer}
+    Route::get('/offer/reports', [OfferController::class, 'reports']);
+    // العروض الشغالة دلوقتي (POS)
+    Route::get('/offers/active', [OfferController::class, 'active']);
     Route::post('/offer/index', [OfferController::class, 'index']);
     Route::post('offer/restore', [OfferController::class, 'restore']);
     Route::delete('offer/delete', [OfferController::class, 'destroy']);
@@ -252,7 +255,6 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::delete('offer/force-delete', [OfferController::class, 'forceDelete']);
     Route::apiResource('offer', OfferController::class);
 });
-    Route::get('/offer/reports', [OfferController::class, 'reports']);
 
 //////////////////////////////////////// offer ////////////////////////////////
 //////////////////////////////////////// offer ////////////////////////////////
