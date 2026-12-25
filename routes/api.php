@@ -608,6 +608,26 @@ Route::get('activity-logs', [ActivityLogController::class, 'index']);
 Route::delete('clear-all', [ActivityLogController::class, 'clearAll']);
 //////////////////////////////////////// clearAll ////////////////////////////////
 
+// Agri Investment (business type: استثمار زراعي)
+Route::middleware(['auth:sanctum'])->prefix('agri')->group(function () {
+    $agri = \App\Http\Controllers\AgriInvestmentController::class;
+    Route::get('settings', [$agri, 'settings']);
+    Route::put('settings', [$agri, 'updateSettings']);
+    Route::get('locations', [$agri, 'locations']);
+    Route::post('locations', [$agri, 'storeLocation']);
+    Route::put('locations/{location}', [$agri, 'updateLocation']);
+    Route::delete('locations/{location}', [$agri, 'destroyLocation']);
+    Route::get('services', [$agri, 'services']);
+    Route::post('services', [$agri, 'storeService']);
+    Route::put('services/{service}', [$agri, 'updateService']);
+    Route::delete('services/{service}', [$agri, 'destroyService']);
+    Route::get('contracts', [$agri, 'contracts']);
+    Route::post('contracts', [$agri, 'storeContract']);
+    Route::get('contracts/{contract}', [$agri, 'showContract']);
+    Route::post('contracts/{contract}/cancel', [$agri, 'cancelContract']);
+    Route::post('contracts/{contract}/installments/pay', [$agri, 'payInstallment']);
+});
+
 // Manufacturing module (additive; all endpoints require Sanctum authentication).
 Route::middleware(['auth:sanctum'])->prefix('manufacturing')->group(function () {
     $c = \App\Http\Controllers\ManufacturingController::class;
