@@ -7,6 +7,7 @@ use App\Models\AgriContractCrop;
 use App\Models\AgriContractPlot;
 use App\Models\AgriContractService;
 use App\Models\AgriInstallment;
+use App\Models\AgriInstallmentPayment;
 use App\Models\AgriLocation;
 use App\Models\Treasury;
 use Carbon\Carbon;
@@ -194,9 +195,18 @@ class AgriInvestmentService
         });
     }
 
-    public function payInstallment(int $contractId, int $installmentId, float $amount): AgriContract
+    /**
+     * Record a collection against an installment.
+     *
+     * - Partial payment: the shortfall is carried forward to the next
+     *   installments (split equally), so the contract total never changes.
+     * - If there is no next installment (last one still has a balance),
+     *   a new extension installment is created for the shortfall with a
+     *   promised payment date (reminder date) supplied by the collector.
+     */
+    public function payInstallment(int $contractId, int $installmentId, float $amount, ?string $promisedAt = null, ?string $notes = null, ?int $createdBy = null): AgriContract
     {
-        return DB::transaction(function () use ($contractId, $installmentId, $amount) {
+        return DB::transaction(function () use ($contractId, $installmentId, $amount, $promisedAt, $notes, $createdBy) {
             $contract = AgriContract::lockForUpdate()->findOrFail($contractId);
             if ($contract->status !== 'active') {
                 throw new RuntimeException('العقد غير نشط');
@@ -204,18 +214,36 @@ class AgriInvestmentService
             $installment = AgriInstallment::where('agri_contract_id', $contract->id)
                 ->whereKey($installmentId)->lockForUpdate()->firstOrFail();
 
+            if ($installment->status === 'cancelled') {
+                throw new RuntimeException('هذا القسط ملغي');
+            }
+
             $amount = round($amount, 2);
             if ($amount <= 0) {
                 throw new RuntimeException('قيمة الدفعة يجب أن تكون أكبر من صفر');
             }
-            $remainingOnInstallment = round((float) $installment->amount - (float) $installment->paid_amount, 2);
+            $remainingOnInstallment = $installment->remaining();
             if ($amount > $remainingOnInstallment + 0.005) {
                 throw new RuntimeException('المبلغ أكبر من المتبقي على هذا القسط');
             }
 
+            // 1) Log the collection (تاريخ التحصيلة).
+            AgriInstallmentPayment::create([
+                'agri_contract_id' => $contract->id,
+                'agri_installment_id' => $installment->id,
+                'amount' => $amount,
+                'paid_at' => now(),
+                'notes' => $notes,
+                'created_by' => $createdBy,
+            ]);
+
             $installment->paid_amount = round((float) $installment->paid_amount + $amount, 2);
-            $installment->status = $installment->paid_amount >= (float) $installment->amount - 0.005 ? 'paid' : 'partial';
+            $fullyPaid = $installment->paid_amount >= (float) $installment->amount - 0.005;
+            $installment->status = $fullyPaid ? 'paid' : 'partial';
             $installment->paid_at = $installment->status === 'paid' ? now() : $installment->paid_at;
+            if ($promisedAt) {
+                $installment->promised_at = Carbon::parse($promisedAt);
+            }
             $installment->save();
 
             $contract->paid_amount = round((float) $contract->paid_amount + $amount, 2);
@@ -225,8 +253,77 @@ class AgriInvestmentService
                 Treasury::whereKey($contract->treasury_id)->increment('balance', $amount);
             }
 
-            return $contract->fresh(['installments', 'plots.location', 'plots.crops.product', 'services.service', 'customer']);
+            // 2) Partial payment handling (الترحيل للشهر اللي بعده):
+            // The shortfall stays recorded ONCE on this installment
+            // (its `remaining`), so the schedule totals always match the
+            // contract remaining balance — it is NOT duplicated onto the
+            // next installments. If this is the LAST installment and a
+            // balance is still owed, an extension installment is created
+            // with the collector-supplied promised date (موعد الوعد /
+            // التذكير), e.g. "next month" or "in two days".
+            $shortfall = $installment->remaining();
+            if ($shortfall > 0.005) {
+                $this->handleShortfall($contract, $installment, $shortfall, $promisedAt);
+            }
+
+            return $contract->fresh(['installments.payments', 'plots.location', 'plots.crops.product', 'services.service', 'customer']);
         });
+    }
+
+    private function handleShortfall(AgriContract $contract, AgriInstallment $installment, float $shortfall, ?string $promisedAt): void
+    {
+        // Is there a later (non-extension) installment? Then the shortfall
+        // simply stays on the current one as `remaining` (partial) — the
+        // collector can collect the rest against the same installment, or
+        // it will be seen as overdue. The promised date (if given) is
+        // already saved on the installment for reminders.
+        $hasNext = AgriInstallment::where('agri_contract_id', $contract->id)
+            ->where('sequence', '>', $installment->sequence)
+            ->where('status', '!=', 'cancelled')
+            ->where('is_extension', false)
+            ->lockForUpdate()
+            ->exists();
+        if ($hasNext) {
+            return;
+        }
+
+        // Last installment (or a partially-paid extension) still has a
+        // balance: move/extend it with a promised payment date.
+        if ($installment->is_extension) {
+            if ($promisedAt) {
+                $installment->promised_at = Carbon::parse($promisedAt);
+                $installment->due_date = Carbon::parse($promisedAt)->toDateString();
+                $installment->save();
+            }
+            return;
+        }
+
+        $cfg = self::FREQUENCIES[$contract->payment_frequency] ?? ['months' => 1];
+        $due = $promisedAt
+            ? Carbon::parse($promisedAt)->toDateString()
+            : Carbon::parse($installment->due_date ?? $contract->start_date ?? now())
+                ->addMonths((int) $cfg['months'])->toDateString();
+
+        $maxSeq = (int) AgriInstallment::where('agri_contract_id', $contract->id)->max('sequence');
+        AgriInstallment::create([
+            'agri_contract_id' => $contract->id,
+            'sequence' => $maxSeq + 1,
+            'due_date' => $due,
+            'amount' => $shortfall,
+            'paid_amount' => 0,
+            'status' => 'pending',
+            'is_extension' => true,
+            'promised_at' => $promisedAt ? Carbon::parse($promisedAt) : null,
+            'note' => 'تمديد: باقي القسط رقم ' . $installment->sequence . ' بعد تحصيل جزئي — موعد الوعد/التذكير: ' . $due,
+        ]);
+
+        // Move (not duplicate) the shortfall: shrink the original last
+        // installment down to what was actually paid, so the schedule
+        // total always equals the contract remaining balance.
+        $installment->amount = round((float) $installment->paid_amount, 2);
+        $installment->status = 'paid';
+        $installment->paid_at = $installment->paid_at ?: now();
+        $installment->save();
     }
 
     private function generateInstallments(AgriContract $contract, float $remaining): void

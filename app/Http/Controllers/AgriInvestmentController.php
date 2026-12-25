@@ -169,7 +169,7 @@ class AgriInvestmentController extends Controller
     public function contracts(Request $request)
     {
         $contracts = AgriContract::query()
-            ->with(['customer', 'salesRepresentative', 'branch', 'plots.location', 'plots.crops.product', 'services.service', 'installments'])
+            ->with(['customer', 'salesRepresentative', 'branch', 'plots.location', 'plots.crops.product', 'services.service', 'installments.payments'])
             ->when($request->filled('status'), fn ($q) => $q->where('status', $request->status))
             ->when($request->filled('customer_id'), fn ($q) => $q->where('customer_id', $request->customer_id))
             ->when($request->filled('search'), fn ($q) => $q->where(function ($w) use ($request) {
@@ -231,7 +231,7 @@ class AgriInvestmentController extends Controller
 
     public function showContract(AgriContract $contract)
     {
-        $contract->load(['customer', 'salesRepresentative', 'branch', 'treasury', 'currency', 'plots.location', 'plots.crops.product', 'services.service', 'installments']);
+        $contract->load(['customer', 'salesRepresentative', 'branch', 'treasury', 'currency', 'plots.location', 'plots.crops.product', 'services.service', 'installments.payments']);
         return response()->json(['data' => $this->contractArray($contract)]);
     }
 
@@ -250,9 +250,18 @@ class AgriInvestmentController extends Controller
         $data = $request->validate([
             'installment_id' => 'required|exists:agri_installments,id',
             'amount' => 'required|numeric|gt:0',
+            'promised_at' => 'nullable|date',
+            'notes' => 'nullable|string|max:1000',
         ]);
         try {
-            $updated = $this->service->payInstallment($contract->id, (int) $data['installment_id'], (float) $data['amount']);
+            $updated = $this->service->payInstallment(
+                $contract->id,
+                (int) $data['installment_id'],
+                (float) $data['amount'],
+                $data['promised_at'] ?? null,
+                $data['notes'] ?? null,
+                $request->user()?->id,
+            );
         } catch (\RuntimeException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }
@@ -310,6 +319,16 @@ class AgriInvestmentController extends Controller
                 'remaining' => round((float) $i->amount - (float) $i->paid_amount, 2),
                 'status' => $i->status,
                 'paid_at' => $i->paid_at?->format('Y-m-d H:i'),
+                'is_extension' => (bool) $i->is_extension,
+                'promised_at' => $i->promised_at?->format('Y-m-d H:i'),
+                'note' => $i->note,
+                'payments' => ($i->relationLoaded('payments') ? $i->payments : collect())->map(fn ($p) => [
+                    'id' => $p->id,
+                    'amount' => (float) $p->amount,
+                    'paid_at' => $p->paid_at?->format('Y-m-d H:i'),
+                    'notes' => $p->notes,
+                    'created_by' => $p->created_by,
+                ])->values(),
             ])->values(),
         ];
     }
